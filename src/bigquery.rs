@@ -10,7 +10,9 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use gcloud_bigquery::client::google_cloud_auth::error::Error as AuthError;
 use gcloud_bigquery::client::{Client, ClientConfig};
+use gcloud_bigquery::http::error::Error as ApiError;
 use gcloud_bigquery::http::job::query::QueryRequest;
 use gcloud_bigquery::http::table::{TableFieldMode, TableFieldSchema, TableFieldType, TableSchema};
 use gcloud_bigquery::http::tabledata::list::{Tuple, Value as BqValue};
@@ -55,8 +57,6 @@ pub async fn build_client(
     credentials_json: &str,
     endpoint_override: Option<&str>,
 ) -> Result<Client, String> {
-    let redact = |e: String| mcpg_plugin_protocol::redact::redact_in_text(&e);
-
     let config = if let Some(endpoint) = endpoint_override {
         // Emulator: no real credentials, talk to the local HTTP endpoint. The
         // config wants `'static` strings, so hand it owned copies.
@@ -67,24 +67,81 @@ pub async fn build_client(
                 credentials_json,
             )
             .await
-            .map_err(|e| redact(format!("BigQuery credentials parse failed: {e}")))?;
+            .map_err(|_| {
+                "BigQuery auth.credentials_json is not a valid credentials file".to_owned()
+            })?;
         // The client also takes authorized_user and external_account files;
         // an external_account makes the gateway read its credential_source.
         if creds.tp != "service_account" {
-            return Err(redact(format!(
+            return Err(format!(
                 "BigQuery auth.credentials_json must be a service_account key, not {}",
                 creds.tp
-            )));
+            ));
         }
         let (config, _project) = ClientConfig::new_with_credentials(creds)
             .await
-            .map_err(|e| redact(format!("BigQuery client auth failed: {e}")))?;
+            .map_err(|e| format!("BigQuery client auth failed: {}", sign_in_cause(&e)))?;
         config
     };
 
-    Client::new(config)
-        .await
-        .map_err(|e| redact(format!("BigQuery client init failed: {e}")))
+    Client::new(config).await.map_err(|e| {
+        // The name of the variant only: its text can quote an address.
+        let debug = format!("{e:?}");
+        let kind = debug.split('(').next().unwrap_or_default();
+        tracing::warn!(target: "mcpg::bigquery", kind, "the BigQuery storage connection was not made");
+        "BigQuery client init failed: the storage connection was not made".to_owned()
+    })
+}
+
+/// The error of an API call. BigQuery's own answer is passed on. An error of
+/// the HTTP client or of the sign-in is named by its kind, because its text
+/// quotes the address of the endpoint or of the `token_uri`.
+fn api_error(step: &str, error: ApiError) -> String {
+    let cause = match error {
+        ApiError::Response(answer) => return format!("BigQuery {step} failed: {answer}"),
+        ApiError::HttpClient(e) => request_cause(
+            e.is_timeout(),
+            e.is_connect(),
+            e.status().map(|s| s.as_u16()),
+        ),
+        ApiError::TokenSource(e) => format!(
+            "the sign-in failed: {}",
+            e.downcast_ref::<AuthError>()
+                .map_or_else(|| "no access token".to_owned(), sign_in_cause)
+        ),
+        ApiError::HttpMiddleware(_) => "the request was not sent".to_owned(),
+    };
+    tracing::warn!(target: "mcpg::bigquery", step, %cause, "a BigQuery call failed");
+    format!("BigQuery {step} failed: {cause}")
+}
+
+fn sign_in_cause(error: &AuthError) -> String {
+    match error {
+        AuthError::HttpError(e) => request_cause(
+            e.is_timeout(),
+            e.is_connect(),
+            e.status().map(|s| s.as_u16()),
+        ),
+        AuthError::TokenErrorResponse { status, error, .. }
+            if error.chars().all(|c| c.is_ascii_lowercase() || c == '_') =>
+        {
+            format!("the token endpoint answered status {status} ({error})")
+        }
+        AuthError::TokenErrorResponse { status, .. } => {
+            format!("the token endpoint answered status {status}")
+        }
+        AuthError::JwtError(_) => "the private key of the service account is not valid".to_owned(),
+        _ => "no access token".to_owned(),
+    }
+}
+
+fn request_cause(timeout: bool, connect: bool, status: Option<u16>) -> String {
+    match status {
+        Some(status) => format!("the server answered status {status}"),
+        None if timeout => "the request timed out".to_owned(),
+        None if connect => "the server could not be connected".to_owned(),
+        None => "the request got no answer".to_owned(),
+    }
 }
 
 /// Run the statement against an already-built client and marshal the result to
@@ -132,7 +189,7 @@ pub async fn run_query(
         .job()
         .query(project_id, &request)
         .await
-        .map_err(|e| format!("BigQuery query failed: {e}"))?;
+        .map_err(|e| api_error("query", e))?;
 
     // A job that did not complete within the server timeout has no rows yet; for
     // the operator-fixed analytical statements this binding runs, surface it as
@@ -192,7 +249,7 @@ pub async fn run_dry_run(
         .job()
         .query(project_id, &request)
         .await
-        .map_err(|e| format!("BigQuery dry run failed: {e}"))?;
+        .map_err(|e| api_error("dry run", e))?;
 
     Ok(estimate_from_response(&response))
 }
@@ -388,6 +445,44 @@ mod tests {
                 format!("BigQuery auth.credentials_json must be a service_account key, not {tp}")
             );
         }
+    }
+
+    #[test]
+    fn a_sign_in_error_has_the_status_and_not_the_text_of_the_endpoint() {
+        for (error, want) in [
+            (
+                "invalid_grant",
+                "the token endpoint answered status 400 (invalid_grant)",
+            ),
+            (
+                "https://in-the-text",
+                "the token endpoint answered status 400",
+            ),
+        ] {
+            let answer = AuthError::TokenErrorResponse {
+                status: 400,
+                error: error.to_owned(),
+                error_description: "in-the-text".to_owned(),
+            };
+            assert_eq!(sign_in_cause(&answer), want);
+        }
+    }
+
+    #[test]
+    fn an_api_error_without_an_answer_has_a_kind() {
+        let sign_in = AuthError::TokenErrorResponse {
+            status: 503,
+            error: "in the text".to_owned(),
+            error_description: String::new(),
+        };
+        assert_eq!(
+            api_error("query", ApiError::TokenSource(Box::new(sign_in))),
+            "BigQuery query failed: the sign-in failed: the token endpoint answered status 503"
+        );
+        assert_eq!(
+            api_error("query", ApiError::TokenSource("in the text".into())),
+            "BigQuery query failed: the sign-in failed: no access token"
+        );
     }
 
     fn field(name: &str, ty: TableFieldType) -> TableFieldSchema {

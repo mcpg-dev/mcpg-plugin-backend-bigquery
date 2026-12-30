@@ -660,6 +660,7 @@ impl BackendPlugin for BigQueryBackendPlugin {
                 params
             }
             Err(e) => {
+                tracing::warn!(tool = %tool_name, profile = backend_name, error = %e, "an expression of the configuration failed");
                 return self
                     .finish_error(
                         &profile,
